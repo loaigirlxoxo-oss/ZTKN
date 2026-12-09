@@ -19,6 +19,9 @@ class SensorHub {
   private onReady: ((list: LiveSensor[]) => void) | null = null;
   // 一度でも観測したセンサーを残すカタログ。瞬間的に値が欠けても一覧から消えないようにする。
   private catalog = new Map<string, LiveSensor>();
+  /** 直近の使用量イベントに入っていたセンサー ID。値の表（editor.usageValues）は古い ID も持ち続けるので、
+   *  「いま届いているか」はこちらで見る（プラン変更で Codex の枠が 30d → 5h/7d に変わった等）。 */
+  usageIds = new Set<string>();
 
   constructor() {
     // 前回のカタログを復元（emit前や欠落中でもピッカーに全件出す＝「見えるものだけ」を解消）
@@ -72,6 +75,7 @@ class SensorHub {
       }
     }
     editor.setUsageValues(m);
+    this.usageIds = new Set(m.keys());
     if (changed) { this.list = this.sorted(); this.persist(); }
   }
 

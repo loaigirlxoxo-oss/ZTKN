@@ -1,6 +1,5 @@
 import { createPanel, createItem, type Panel, type PanelItem } from "$lib/model/panel";
 import { sensors } from "$lib/sensors/live.svelte";
-import { editor } from "$lib/editor/editorState.svelte";
 import { pickLhm, pickNetwork, totalPowerIds, gpuPowerIsEstimated, systemPowerId } from "$lib/sensors/match";
 
 // 標準テンプレ「Default」。CPU/GPU(丸ゲージ+中心%、温度・メモリ横バー)、ネットワーク線グラフ、
@@ -152,14 +151,19 @@ export function buildDefaultTemplate(): Panel {
     { kind: "reset", title: "5h リセット", id: CR("5h リセット") },
     { kind: "reset", title: "7d リセット", id: CR("7d リセット") },
   ]);
-  // Codex の長い枠はプランで長さが違い（plus は 7d、Go は 30d）、センサー名もそれに合わせて変わる。
-  // いま値が届いている Codex の使用率から長い枠の呼び名を拾う（カタログには前のプランの名前も残るので、値の有無で選ぶ）。
-  // まだ届いていなければ 7d として置く。5h 枠は無いプランが多いので置かない。
-  const codexWin = sensors.list.find((s) => s.hw === "Codex" && s.type === "Usage" && !s.name.startsWith("5h") && editor.usageValues.has(s.id))
-    ?.name.replace(" 使用率", "") ?? "7d";
+  // Codex の枠はプランで違う（plus は 5h と 7d、Go は 30d の1枠だけ。2026-12-10 実測）。センサー名も枠の長さで変わる。
+  // いま値が届いている Codex の使用率から枠を拾う（カタログには前のプランの名前も残るので、値の有無で選ぶ）。
+  // まだ何も届いていなければ plus の形（5h と 7d）で置く。並びは Claude 列と同じ。
+  const codexWins = sensors.list
+    .filter((s) => s.hw === "Codex" && s.type === "Usage" && sensors.usageIds.has(s.id))
+    .map((s) => s.name.replace(" 使用率", ""));
+  const codexHas5h = codexWins.length === 0 || codexWins.includes("5h");
+  const codexLong = codexWins.find((w) => w !== "5h") ?? "7d";
   column(1, "Codex", CODEX, [
-    { kind: "bar", title: `${codexWin} 使用率`, id: XU(`${codexWin} 使用率`) },
-    { kind: "reset", title: `${codexWin} リセット`, id: XR(`${codexWin} リセット`) },
+    ...(codexHas5h ? [{ kind: "bar" as const, title: "5h 使用率", id: XU("5h 使用率") }] : []),
+    { kind: "bar", title: `${codexLong} 使用率`, id: XU(`${codexLong} 使用率`) },
+    ...(codexHas5h ? [{ kind: "reset" as const, title: "5h リセット", id: XR("5h リセット") }] : []),
+    { kind: "reset", title: `${codexLong} リセット`, id: XR(`${codexLong} リセット`) },
   ]);
   // Antigravity は Gemini と Claude/GPT の2グループ。使っていない枠はリセット時刻が来ないので、Gemini 5h だけ数える。
   column(2, "Antigravity", AGY, [
