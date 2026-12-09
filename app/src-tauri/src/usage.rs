@@ -528,6 +528,7 @@ pub struct MuseUsage {
     pub weekly_pct: f64,
     pub weekly_reset: i64,          // epoch ミリ秒。0 = 不明
     pub topup_pct: Option<f64>,     // トップアップ（追加購入分）の使用率
+    pub topup_tokens_left: Option<f64>, // トップアップの残りトークン数（設定画面の表示から。2桁ほどの概数）
 }
 
 pub fn parse_muse_usage(line: &str) -> Result<MuseUsage, String> {
@@ -540,6 +541,7 @@ pub fn parse_muse_usage(line: &str) -> Result<MuseUsage, String> {
         weekly_pct: v["weeklyPct"].as_f64().ok_or("no weeklyPct")?.clamp(0.0, 100.0),
         weekly_reset: v["weeklyResetsAt"].as_i64().map(|s| s * 1000).unwrap_or(0),
         topup_pct: v["topupPct"].as_f64().map(|p| p.clamp(0.0, 100.0)),
+        topup_tokens_left: v["topupTokensLeft"].as_f64(),
     })
 }
 
@@ -555,6 +557,12 @@ fn muse_sensors(u: &MuseUsage) -> Vec<Value> {
     if let Some(p) = u.topup_pct {
         s.push(json!({
             "id": "Muse|トップアップ使用率|Usage", "name": "トップアップ使用率", "hw": "Muse", "type": "Usage", "unit": "%", "value": p
+        }));
+    }
+    // 億単位の数を桁で読ませないよう、10億（B）単位で出す。設定画面と同じ表し方。
+    if let Some(t) = u.topup_tokens_left {
+        s.push(json!({
+            "id": "Muse|トップアップ残り|Tokens", "name": "トップアップ残り", "hw": "Muse", "type": "Tokens", "unit": "B", "value": t / 1e9
         }));
     }
     s
@@ -750,13 +758,15 @@ mod tests {
 
     #[test]
     fn muse_parses_helper_output() {
-        let u = parse_muse_usage(r#"{"ok": true, "tier": "Power", "weeklyPct": 3, "weeklyResetsAt": 1797268888, "topupPct": 20.9067625}"#).unwrap();
+        let u = parse_muse_usage(r#"{"ok": true, "tier": "Power", "weeklyPct": 3, "weeklyResetsAt": 1797268888, "topupPct": 20.9067625, "topupTokensLeft": 5500000000.0}"#).unwrap();
         assert_eq!(u.tier, "Power");
         assert_eq!(u.weekly_pct, 3.0);
         assert_eq!(u.weekly_reset, 1_797_268_888_000); // 秒 → ミリ秒
         let s = muse_sensors(&u);
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.len(), 4);
         assert_eq!(s[0]["id"], "Muse|週 使用率|Usage");
+        assert_eq!(s[3]["id"], "Muse|トップアップ残り|Tokens");
+        assert_eq!(s[3]["value"], 5.5); // 10億単位
         assert_eq!(s[1]["value"], 1_797_268_888_000i64);
         assert!((s[2]["value"].as_f64().unwrap() - 20.91).abs() < 0.01);
     }

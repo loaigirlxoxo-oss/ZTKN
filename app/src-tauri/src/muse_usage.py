@@ -87,6 +87,20 @@ def call(action_id):
     return "error", "no subscription in response"
 
 
+TOKENS_LEFT_RE = re.compile(r'\(([\d.,]+)\s*([KMBT]?)\s*tokens left\)', re.I)
+SCALE = {"": 1, "K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}
+
+
+def tokens_left(label):
+    """Tokens left as shown on the settings page, e.g. "21% used (5.5B tokens left)" -> 5.5e9.
+
+    topupBalance is not in tokens (measured: balance 221,461,065 while the page says 5.5B
+    tokens left), so the page's own label is the only token count available.
+    """
+    m = TOKENS_LEFT_RE.search(label or "")
+    return float(m.group(1).replace(",", "")) * SCALE[m.group(2).upper()] if m else None
+
+
 def load_cache():
     try:
         with open(CACHE, encoding="utf-8") as f:
@@ -125,6 +139,7 @@ def main():
         "weeklyPct": usage.get("percentUsed"),
         "weeklyResetsAt": usage.get("resetsAt"),  # epoch seconds
         "topupPct": (1 - balance / total) * 100 if total and balance is not None else None,
+        "topupTokensLeft": tokens_left(sub.get("topupRowValueLabel")),
     })
 
 

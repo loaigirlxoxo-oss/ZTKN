@@ -59,6 +59,14 @@ export function buildDefaultTemplate(): Panel {
     add(v);
   };
 
+  // ラベル＋数値（バーにしない量。残りトークン数など）。
+  const valueRow = (x: number, y: number, w: number, title: string, sensor: string, fmt: string, color: string, labelW = 60) => {
+    label(title, x, y + 3, 14, color, labelW - 2, "left");
+    const t = createItem("SensorText", { x: x + labelW + 2, y: y + 2 });
+    t.sensorSrc = sensor; t.format = fmt; t.style.fontSize = 15; t.style.color = INK; t.style.align = "left"; t.rect.w = w - (labelW + 2); t.rect.h = 22;
+    add(t);
+  };
+
   // ラベル＋リセットまでの残り時間カウントダウン。
   const resetRow = (x: number, y: number, w: number, title: string, sensor: string, color: string, labelW = 60) => {
     label(title, x, y + 3, 14, color, labelW - 2, "left");
@@ -126,13 +134,14 @@ export function buildDefaultTemplate(): Panel {
   // --- 下段: AI の使用量。4列（Claude / Codex / Antigravity / Muse）、各列は 見出し → 使用率のバー → リセット の順 ---
   // 列幅 420・間隔 40 で 60..1860 に収め、行は 34px 刻みで全列の高さをそろえる。
   const COL_W = 420, COL_X = [60, 520, 980, 1440], ROW0 = 346, ROW_H = 34, LABEL_W = 120;
-  type Row = { kind: "bar"; title: string; id: string } | { kind: "reset"; title: string; id: string };
+  type Row = { kind: "bar" | "reset"; title: string; id: string } | { kind: "value"; title: string; id: string; fmt: string };
   const column = (i: number, name: string, c: [string, string], rows: Row[]) => {
     const x = COL_X[i];
     label(name, x, 312, 20, c[0], COL_W, "left");
     rows.forEach((r, k) => {
       const y = ROW0 + k * ROW_H;
       if (r.kind === "bar") bar(x, y, COL_W, r.title, r.id, [0, 100], c, "%d%", c[0], LABEL_W);
+      else if (r.kind === "value") valueRow(x, y, COL_W, r.title, r.id, r.fmt, c[0], LABEL_W);
       else resetRow(x, y, COL_W, r.title, r.id, c[0], LABEL_W);
     });
   };
@@ -159,6 +168,7 @@ export function buildDefaultTemplate(): Panel {
   column(3, "Muse", MUSE, [
     { kind: "bar", title: "週 使用率", id: MU("週 使用率") },
     { kind: "bar", title: "トップアップ", id: MU("トップアップ使用率") },
+    { kind: "value", title: "トップアップ残り", id: "Muse|トップアップ残り|Tokens", fmt: "%.1fB トークン" }, // 10億単位
     { kind: "reset", title: "週 リセット", id: MR("週 リセット") },
   ]);
 
