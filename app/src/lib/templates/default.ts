@@ -3,7 +3,8 @@ import { sensors } from "$lib/sensors/live.svelte";
 import { pickLhm, pickNetwork, totalPowerIds, gpuPowerIsEstimated, systemPowerId } from "$lib/sensors/match";
 
 // 標準テンプレ「Default」。CPU/GPU(丸ゲージ+中心%、温度・メモリ横バー)、ネットワーク線グラフ、
-// 総消費電力(CPU+GPU合算。GPUが電力を返さない機種は推定値)、Claude/Codex の使用量(5h/7d 横バー)＋5hリセットのカウントダウンを1画面に整列して並べる。
+// 総消費電力(CPU+GPU合算。GPUが電力を返さない機種は推定値)、AI の使用量(Claude / Codex / Antigravity / Muse の4列。
+// 横バー＋リセットまでのカウントダウン)を1画面に整列して並べる。
 // ハードは実機(LHM)から解決、使用量は固定ID(usageイベント)を直接参照。
 export function buildDefaultTemplate(): Panel {
   const panel = createPanel(1920, 520);
@@ -19,6 +20,8 @@ export function buildDefaultTemplate(): Panel {
   const PWR: [string, string] = ["#ffd23f", "#ff8a3b"]; // 電力（dense と同じ）
   const CLAUDE: [string, string] = ["#d97757", "#ffb14e"]; // Claudeオレンジ
   const CODEX: [string, string] = ["#10a37f", "#3ad2a0"];  // OpenAIグリーン
+  const AGY: [string, string] = ["#4285f4", "#8ab4f8"];    // Googleブルー
+  const MUSE: [string, string] = ["#a970ff", "#e3a6ff"];   // Muse パープル
   const WARMC = "#ffb14e", COOLC = "#00d2c4", INK = "#eee8d6";
   const FONT = "夜永オールド明朝 Bold"; // 夜永 Bold。ja-JP環境のピッカーが返す日本語ファミリ名（英名"Yonaga Old Mincho Bold"では一致しない）
 
@@ -76,6 +79,8 @@ export function buildDefaultTemplate(): Panel {
   // 使用量は固定ID（usageイベント）を直接参照
   const CU = (n: string) => `Claude|${n}|Usage`, CR = (n: string) => `Claude|${n}|Reset`;
   const XU = (n: string) => `Codex|${n}|Usage`, XR = (n: string) => `Codex|${n}|Reset`;
+  const AU = (id: string) => `Antigravity|${id}|Usage`, AR = (id: string) => `Antigravity|${id}|Reset`; // id は枠の id（gemini-5h 等）
+  const MU = (n: string) => `Muse|${n}|Usage`, MR = (n: string) => `Muse|${n}|Reset`;
 
   // --- 上段: CPU（左）/ ネットワーク（中）/ GPU（右） ---
   gauge(215, 24, 170, cpuLoad, WARM, "CPU", WARMC); // バー列(60..540)中心=300
@@ -118,29 +123,44 @@ export function buildDefaultTemplate(): Panel {
   const div = createItem("Line", { x: 60, y: 302 });
   div.rect.w = 1800; div.rect.h = 2; div.style.color = "#333"; div.lineWidth = 1; add(div);
 
-  // --- 下段: Claude（左）/ Codex（右） ---
-  label("Claude", 60, 312, 20, CLAUDE[0], 860, "left");
-  bar(60, 346, 860, "5h 使用率", CU("5h 使用率"), [0, 100], CLAUDE, "%d%", CLAUDE[0], 100);
-  bar(60, 380, 860, "7d 使用率", CU("7d 使用率"), [0, 100], CLAUDE, "%d%", CLAUDE[0], 100);
-  resetRow(60, 414, 860, "5h リセット", CR("5h リセット"), CLAUDE[0], 100);
-
-  // Codex(plusプラン)は7d枠のみ＝5h枠は存在しない。実在する枠だけ置く。
-  label("Codex", 1000, 312, 20, CODEX[0], 860, "left");
-  bar(1000, 346, 860, "7d 使用率", XU("7d 使用率"), [0, 100], CODEX, "%d%", CODEX[0], 100);
-  resetRow(1000, 380, 860, "7d リセット", XR("7d リセット"), CODEX[0], 100);
-
-  // --- 承認待ち（Claude/Codexが承認プロンプトで止まってる件数＋どのフォルダか）。各セクションの下に分けて置く ---
-  const ALERT = "#ff8a5b", RUN = "#5fd6c8";
-  const alertBlock = (x: number, y: number, w: number, provider: string, runId: string, waitId: string) => {
-    const run = createItem("SensorText", { x, y });
-    run.sensorSrc = runId; run.format = "実行中 %d"; run.style.fontSize = 14; run.style.color = RUN; run.style.align = "left"; run.rect.w = 110; run.rect.h = 18; add(run);
-    const wait = createItem("SensorText", { x: x + 130, y });
-    wait.sensorSrc = waitId; wait.format = "承認待ち %d"; wait.style.fontSize = 14; wait.style.color = ALERT; wait.style.align = "left"; wait.rect.w = 130; wait.rect.h = 18; add(wait);
-    const al = createItem("AlertList", { x, y: y + 22 }); // 承認待ちフォルダ一覧
-    al.rect.w = w; al.rect.h = 44; al.sensorSrc = provider; al.style.fontSize = 13; al.style.color = ALERT; add(al);
+  // --- 下段: AI の使用量。4列（Claude / Codex / Antigravity / Muse）、各列は 見出し → 使用率のバー → リセット の順 ---
+  // 列幅 420・間隔 40 で 60..1860 に収め、行は 34px 刻みで全列の高さをそろえる。
+  const COL_W = 420, COL_X = [60, 520, 980, 1440], ROW0 = 346, ROW_H = 34, LABEL_W = 120;
+  type Row = { kind: "bar"; title: string; id: string } | { kind: "reset"; title: string; id: string };
+  const column = (i: number, name: string, c: [string, string], rows: Row[]) => {
+    const x = COL_X[i];
+    label(name, x, 312, 20, c[0], COL_W, "left");
+    rows.forEach((r, k) => {
+      const y = ROW0 + k * ROW_H;
+      if (r.kind === "bar") bar(x, y, COL_W, r.title, r.id, [0, 100], c, "%d%", c[0], LABEL_W);
+      else resetRow(x, y, COL_W, r.title, r.id, c[0], LABEL_W);
+    });
   };
-  alertBlock(60, 446, 860, "claude", "Claude|実行中|Alert", "Claude|承認待ち|Alert"); // Claude列の下（左）
-  alertBlock(1000, 446, 860, "codex", "Codex|実行中|Alert", "Codex|承認待ち|Alert"); // Codex列の下（右）＝同じ高さ
+  column(0, "Claude", CLAUDE, [
+    { kind: "bar", title: "5h 使用率", id: CU("5h 使用率") },
+    { kind: "bar", title: "7d 使用率", id: CU("7d 使用率") },
+    { kind: "reset", title: "5h リセット", id: CR("5h リセット") },
+    { kind: "reset", title: "7d リセット", id: CR("7d リセット") },
+  ]);
+  // Codex(plusプラン)は7d枠のみ＝5h枠は存在しない。実在する枠だけ置く。
+  column(1, "Codex", CODEX, [
+    { kind: "bar", title: "7d 使用率", id: XU("7d 使用率") },
+    { kind: "reset", title: "7d リセット", id: XR("7d リセット") },
+  ]);
+  // Antigravity は Gemini と Claude/GPT の2グループ。使っていない枠はリセット時刻が来ないので、Gemini 5h だけ数える。
+  column(2, "Antigravity", AGY, [
+    { kind: "bar", title: "Gemini 5h", id: AU("gemini-5h") },
+    { kind: "bar", title: "Gemini 週", id: AU("gemini-weekly") },
+    { kind: "bar", title: "Claude/GPT 5h", id: AU("3p-5h") },
+    { kind: "bar", title: "Claude/GPT 週", id: AU("3p-weekly") },
+    { kind: "reset", title: "Gemini 5h", id: AR("gemini-5h") },
+  ]);
+  // Muse はツールバーで Muse アプリのフォルダを指定したときだけ値が来る。
+  column(3, "Muse", MUSE, [
+    { kind: "bar", title: "週 使用率", id: MU("週 使用率") },
+    { kind: "bar", title: "トップアップ", id: MU("トップアップ使用率") },
+    { kind: "reset", title: "週 リセット", id: MR("週 リセット") },
+  ]);
 
   // 全テキストのフォントを夜永 Bold に統一（テキスト以外のitemに入っても無害）
   for (const it of items) it.style.fontFamily = FONT;
