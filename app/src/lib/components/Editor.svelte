@@ -246,7 +246,7 @@
     <label class="mini-check" title="メモリモジュールの温度を読む。SMBus を使うので、RGB 制御ソフトなど他のツールとぶつかると、センサーが固まって PC の再起動が必要になることがあります">
       <input type="checkbox" checked={memoryTemps} onchange={(e) => toggleMemoryTemps(e.currentTarget.checked)} /> メモリ温度
     </label>
-    <label class="mini-check" title="Muse アプリのフォルダ（例 D:\VSCode\Muse）。指定すると、そのログイン情報で muse.ai から使用量を5分おきに取ります。空にすると取りません">
+    <label class="mini-check" title="Muse アプリのフォルダ（.venv と src\gateway_py があるフォルダ）。指定すると、そのログイン情報で muse.ai から使用量を5分おきに取ります。空にすると取りません">
       Muse <input class="muse-dir" type="text" placeholder="フォルダ" value={museDir} onchange={(e) => setMuseDir(e.currentTarget.value)} />
     </label>
     <span class="msg">{msg}</span>

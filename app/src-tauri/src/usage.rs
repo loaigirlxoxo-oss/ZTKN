@@ -561,7 +561,7 @@ fn muse_sensors(u: &MuseUsage) -> Vec<Value> {
 }
 
 // muse_dir = Muse アプリのフォルダ、action_cache = 呼び出し識別子を覚えておくファイル。
-// 識別子の探し直し（muse.ai の更新後）は 30〜40 秒かかるので、制限時間は長めにとる。
+// 識別子の探し直し（muse.ai の更新後）は静的ファイルを間隔を空けて約1,400件読むので、3分ほどかかる。
 pub fn fetch_muse_usage(muse_dir: &std::path::Path, action_cache: &std::path::Path) -> Result<MuseUsage, String> {
     let python = muse_dir.join(".venv").join("Scripts").join("python.exe");
     if !python.is_file() {
@@ -570,7 +570,7 @@ pub fn fetch_muse_usage(muse_dir: &std::path::Path, action_cache: &std::path::Pa
     let mut cmd = Command::new(python);
     cmd.arg("-I").arg("-c").arg(MUSE_SCRIPT).arg(muse_dir).arg(action_cache);
     cmd.env("PYTHONIOENCODING", "utf-8");
-    parse_muse_usage(&run_capture(cmd, Duration::from_secs(180), "muse usage")?)
+    parse_muse_usage(&run_capture(cmd, Duration::from_secs(420), "muse usage")?)
 }
 
 #[cfg(test)]
