@@ -100,8 +100,10 @@ Claude Code / Codex CLI の状態をサブモニタに出せます。値は**す
 
 - **Claude**: `~/.claude/.credentials.json` の OAuth トークンで Claude 自身の `/api/oauth/usage` を叩き、5時間枠 / 7日枠の使用率とリセット時刻を取得（Claude UI と同じ実値）。
 - **Codex**: ローカルの `codex app-server` に JSON-RPC で問い合わせ（`account/rateLimits/read`）。プランにより 7日枠のみ等あり。
+- **Antigravity**: Antigravity CLI（`agy`）の `agy usage --json` で、Gemini と Claude/GPT の各グループの 5時間枠 / 週枠の使用率とリセット時刻を取得。App・IDE を開いていなくても取れます。`agy` にログインしておく必要があります（場所は `%LOCALAPPDATA%\agy\bin\agy.exe`、環境変数 `AGY_BIN` で変更可）。
+- **Muse**（任意）: muse.ai には公開の使用量 API が無いため、自作の Muse クライアントのログイン情報で、設定画面と同じ読み取り処理を呼びます。ツールバーの **「Muse」欄にそのクライアントのフォルダ**（`.venv` と `src/gateway_py` があるもの）を入れたときだけ動き、週枠の使用率・リセット時刻・トップアップの使用率を出します。muse.ai の非公開の処理なので、仕様が変わると取れなくなることがあります。
 - センサーピッカーの **Claude / Codex グループ**に「5h 使用率」「7d 使用率」「リセット」等が出るので、ゲージ・バー・数値・カウントダウン（`残り %t`）に割り当てられます。
-- 更新間隔: Claude 約 60 秒 / Codex 約 300 秒。
+- 更新間隔: どれも約 5 分（Claude と Muse は、失敗が続くと間隔を最大 1 時間まで延ばします）。
 
 ### 2. 承認待ち / 実行中アラート — ツールバーの「AI連携」で有効化
 

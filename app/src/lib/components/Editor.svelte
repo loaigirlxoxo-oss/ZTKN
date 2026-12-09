@@ -49,6 +49,22 @@
     setTimeout(() => { msg = ""; }, 4000);
   }
 
+  // Muse の使用量。Muse アプリ（自作クライアント）のフォルダを指定したときだけ、そのログイン情報で取りに行く。
+  let museDir = $state("");
+  invoke<{ museDir: string }>("get_usage_options")
+    .then((o) => { museDir = o.museDir; })
+    .catch(() => { /* 非Tauri実行時は無視 */ });
+  async function setMuseDir(dir: string): Promise<void> {
+    try {
+      const o = await invoke<{ museDir: string }>("set_usage_options", { museDir: dir });
+      museDir = o.museDir;
+      msg = museDir ? "Muse の使用量を取ります（数分以内に出ます）" : "Muse の使用量を取りません";
+    } catch (e) {
+      msg = `${e}`;
+    }
+    setTimeout(() => { msg = ""; }, 6000);
+  }
+
   async function restartSensors(): Promise<void> {
     msg = "センサーを読み直しています…";
     try {
@@ -230,6 +246,9 @@
     <label class="mini-check" title="メモリモジュールの温度を読む。SMBus を使うので、RGB 制御ソフトなど他のツールとぶつかると、センサーが固まって PC の再起動が必要になることがあります">
       <input type="checkbox" checked={memoryTemps} onchange={(e) => toggleMemoryTemps(e.currentTarget.checked)} /> メモリ温度
     </label>
+    <label class="mini-check" title="Muse アプリのフォルダ（例 D:\VSCode\Muse）。指定すると、そのログイン情報で muse.ai から使用量を5分おきに取ります。空にすると取りません">
+      Muse <input class="muse-dir" type="text" placeholder="フォルダ" value={museDir} onchange={(e) => setMuseDir(e.currentTarget.value)} />
+    </label>
     <span class="msg">{msg}</span>
   </div>
 
@@ -269,6 +288,7 @@
   .mini { padding: 2px 6px; background: #2a2a2a; color: #ddd; border: 1px solid #3a3a3a; cursor: pointer; }
   .msg { color: #00ffcc; font-size: 12px; }
   .mini-check { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #aab; cursor: pointer; }
+  .muse-dir { width: 140px; font-size: 12px; }
   .editor { display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; }
   .canvas-wrap { flex: 1; padding: 16px; overflow: auto; height: 100%; }
   .drawer { flex: 0 0 38vh; min-height: 0; }

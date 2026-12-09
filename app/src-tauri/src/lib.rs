@@ -217,6 +217,49 @@ fn set_sensor_options(memory_temperature: bool) -> Result<SensorOptions, String>
     Ok(opts)
 }
 
+// AI 使用量の取り方の設定。センサーの設定（ztkn-settings.json）とは別のファイルに置く。
+// 同じファイルにすると、片方を保存したときにもう片方の項目を消してしまうため。
+#[derive(serde::Serialize, serde::Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct UsageOptions {
+    /// Muse アプリのフォルダ。空なら Muse の使用量は取らない（Muse アプリを持っていない人が大半）。
+    muse_dir: String,
+}
+
+fn usage_settings_path() -> PathBuf {
+    settings_path().with_file_name("ztkn-usage.json")
+}
+
+fn load_usage_options() -> UsageOptions {
+    std::fs::read_to_string(usage_settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_usage_options() -> UsageOptions {
+    load_usage_options()
+}
+
+// 空でなければ、Muse アプリのフォルダらしいか（Python と Muse の部品があるか）を確かめてから保存する。
+#[tauri::command]
+fn set_usage_options(muse_dir: String) -> Result<UsageOptions, String> {
+    let muse_dir = muse_dir.trim().trim_matches('"').to_string();
+    if !muse_dir.is_empty() {
+        let d = PathBuf::from(&muse_dir);
+        for need in [d.join(".venv").join("Scripts").join("python.exe"), d.join("src").join("gateway_py").join("gateway.py")] {
+            if !need.is_file() {
+                return Err(format!("Muse アプリのフォルダではないようです（{} が無い）", need.display()));
+            }
+        }
+    }
+    let opts = UsageOptions { muse_dir };
+    let json = serde_json::to_string_pretty(&opts).map_err(|e| e.to_string())?;
+    std::fs::write(usage_settings_path(), json).map_err(|e| format!("設定を保存できない: {e}"))?;
+    Ok(opts)
+}
+
 // PC 固有の部品構成（電力推定用）。Panels と同じくアプリ基準に置く（debug=app/, 製品=exe と同じ場所）。
 fn pc_profile_path() -> PathBuf {
     let mut d = assets_dir();
@@ -454,6 +497,9 @@ fn start_usage_poller() {
         let mut claude_cache: Option<usage::ClaudeUsage> = None;
         let mut codex_cache: Option<usage::CodexUsage> = None;
         let mut ag_cache: Option<usage::AntigravityUsage> = None;
+        let mut muse_cache: Option<usage::MuseUsage> = None;
+        let mut muse_next = 0u64;
+        let mut muse_backoff = 0u64;
         let mut tick = 0u64;
         let mut claude_next = 0u64; // 次に Claude を取得するtick
         let mut claude_backoff = 0u64; // 連続失敗時の追加待ち(tick)
@@ -483,9 +529,29 @@ fn start_usage_poller() {
                     Err(e) => eprintln!("[usage] antigravity: {e}"),
                 }
             }
+            // Muse は利用者のログイン情報で muse.ai に問い合わせるので、失敗したら Claude と同じく間隔を延ばす。
+            // フォルダが未設定なら何もしない（設定を外したら表示も消す）。設定の変更は次の回から効く。
+            let muse_dir = load_usage_options().muse_dir;
+            if muse_dir.is_empty() {
+                muse_cache = None;
+            } else if tick >= muse_next {
+                let cache = usage_settings_path().with_file_name("muse-action.json");
+                match usage::fetch_muse_usage(std::path::Path::new(&muse_dir), &cache) {
+                    Ok(m) => {
+                        muse_cache = Some(m);
+                        muse_backoff = 0;
+                        muse_next = tick + USAGE_INTERVAL_TICKS;
+                    }
+                    Err(e) => {
+                        eprintln!("[usage] muse: {e}");
+                        muse_backoff = (muse_backoff.max(USAGE_INTERVAL_TICKS) * 2).min(BACKOFF_MAX_TICKS);
+                        muse_next = tick + muse_backoff;
+                    }
+                }
+            }
             live::publish(
                 "usage",
-                usage::usage_event_json(claude_cache.as_ref(), codex_cache.as_ref(), ag_cache.as_ref()),
+                usage::usage_event_json(claude_cache.as_ref(), codex_cache.as_ref(), ag_cache.as_ref(), muse_cache.as_ref()),
             );
             tick += 1;
             std::thread::sleep(std::time::Duration::from_secs(USAGE_TICK_SECS));
@@ -749,7 +815,7 @@ pub fn run() {
             get_claude_usage_event, get_agent_alerts, ai_hooks_status, set_ai_hooks,
             restart_sensor_sidecar,
             audio::audio_start, audio::audio_stop, audio::audio_status, audio::audio_frame,
-            live::get_live, get_sensor_options, set_sensor_options, webmem::renderer_memory_mb
+            live::get_live, get_sensor_options, set_sensor_options, get_usage_options, set_usage_options, webmem::renderer_memory_mb
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

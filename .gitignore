@@ -40,3 +40,5 @@ app/image/
 app/pc-profile.json
 # アプリの設定（PCごと）。配布物には含めない
 app/ztkn-settings.json
+app/ztkn-usage.json
+app/muse-action.json

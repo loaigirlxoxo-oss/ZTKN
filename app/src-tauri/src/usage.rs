@@ -1,7 +1,8 @@
 // AI ツールのプラン使用量(残量%・リセット時刻)を取得するコレクタ。
 // - Claude  : /api/oauth/usage REST API（OAuth token 認証）
 // - Codex   : ローカル CLI app-server への stdio JSON-RPC
-// - Antigravity: ローカル language_server プロセスへの HTTPS（自己署名 TLS）
+// - Antigravity: Antigravity CLI の `agy usage --json`
+// - Muse    : muse.ai 設定画面の読み取り処理（Muse アプリの Python 経由。muse_usage.py）
 // 非公開/内部 API が多いので防御的にパースし、失敗はソフトに扱う。
 
 use std::io::{BufRead, BufReader, Write};
@@ -122,17 +123,19 @@ pub fn usage_event_json(
     claude: Option<&ClaudeUsage>,
     codex: Option<&CodexUsage>,
     antigravity: Option<&AntigravityUsage>,
+    muse: Option<&MuseUsage>,
 ) -> String {
     let mut sensors: Vec<Value> = vec![];
     if let Some(c) = claude { sensors.extend(claude_sensors(c)); }
     if let Some(c) = codex { sensors.extend(codex_sensors(c)); }
     if let Some(a) = antigravity { sensors.extend(antigravity_sensors(a)); }
+    if let Some(m) = muse { sensors.extend(muse_sensors(m)); }
     json!({ "source": "usage", "sensors": sensors }).to_string()
 }
 
 // 起動時シード等で Claude 単体を出す薄いラッパ。
 pub fn claude_usage_event_json(u: &ClaudeUsage) -> String {
-    usage_event_json(Some(u), None, None)
+    usage_event_json(Some(u), None, None, None)
 }
 
 // OAuth アクセストークンを Claude Code と同じ探索順で得る。
@@ -375,240 +378,199 @@ pub fn fetch_codex_usage() -> Result<CodexUsage, String> {
     }
 }
 
+// ---- 外部コマンドの出力を時間制限つきで受け取る ----
+
+// 子プロセスの標準出力を最後まで読む。固まったらツリーごと終了させてエラーにする。
+fn run_capture(mut cmd: Command, timeout: Duration, what: &str) -> Result<String, String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{what}: spawn: {e}"))?;
+    let pid = child.id();
+    let mut stdout = child.stdout.take().ok_or_else(|| format!("{what}: no stdout"))?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        let _ = tx.send(s);
+    });
+    let outcome = rx.recv_timeout(timeout);
+    if outcome.is_err() {
+        #[cfg(windows)]
+        kill_tree(pid);
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            let _ = child.kill();
+        }
+    }
+    let _ = child.wait();
+    outcome.map_err(|_| format!("{what}: timeout"))
+}
+
 // ---- Antigravity (Google) の使用量 ----
-// ag-quota VSCode 拡張 (henrikdev.ag-quota) のプロトコルを Rust で再現。
-// language_server_windows_x64.exe のコマンドライン引数から port/token を取得し、
-// ローカル HTTPS (自己署名証明書) で GetUserStatus を呼ぶ。
+// Antigravity CLI の `agy usage --json` を呼ぶ。App / IDE / CLI は同じ枠を共有するので、
+// どれも起動していなくても取れる（以前は IDE の language_server を叩いていて、IDE 起動中しか取れなかった）。
+// 1回 5〜6 秒かかり、使用量は消費しない（2026-12-10 実測）。
+// 枠は「モデルのグループ × 5時間／週」。残量(remaining_fraction)で返るので使用率へ直す。
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AgBucket {
+    pub id: String,   // "gemini-5h" など。センサー ID に使う（表示名は変わりうる）
+    pub name: String, // "Gemini 5h"
+    pub used_pct: f64,
+    pub reset_ms: i64, // 0 = 返ってこない（使っていない枠はリセット時刻が無い）
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 pub struct AntigravityUsage {
-    pub credits_used_pct: Option<f64>, // 月間プロンプトクレジット使用率 0..100
-    pub models: Vec<AgModel>,
+    pub buckets: Vec<AgBucket>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct AgModel {
-    pub label: String,
-    pub used_pct: f64,  // (1 - remainingFraction) * 100
-    pub reset_ms: i64,
+fn ag_group_label(name: &str) -> String {
+    match name {
+        "Gemini Models" => "Gemini".into(),
+        "Claude and GPT models" => "Claude/GPT".into(),
+        other => other.into(),
+    }
+}
+
+fn ag_window_label(window: &str) -> String {
+    match window {
+        "weekly" => "週".into(),
+        other => other.into(), // "5h"
+    }
+}
+
+pub fn parse_antigravity_usage(body: &str) -> Result<AntigravityUsage, String> {
+    let v: Value = serde_json::from_str(body.trim()).map_err(|e| format!("json: {e}"))?;
+    if v["status"].as_str() != Some("SUCCESS") {
+        return Err(format!("status={} {}", v["status"], v["response"].as_str().unwrap_or("").trim()));
+    }
+    let groups = v["command"]["data"]["groups"].as_array().ok_or("no groups")?;
+    let mut buckets = vec![];
+    for g in groups {
+        let group = ag_group_label(g["name"].as_str().unwrap_or("?"));
+        for b in g["buckets"].as_array().into_iter().flatten() {
+            let (Some(id), Some(remaining)) = (b["id"].as_str(), b["remaining_fraction"].as_f64()) else { continue };
+            buckets.push(AgBucket {
+                id: id.to_string(),
+                name: format!("{group} {}", ag_window_label(b["window"].as_str().unwrap_or("?"))),
+                used_pct: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                reset_ms: iso_to_epoch_ms(&b["reset_time"]),
+            });
+        }
+    }
+    Ok(AntigravityUsage { buckets })
 }
 
 fn antigravity_sensors(u: &AntigravityUsage) -> Vec<Value> {
     let mut s = vec![];
-    if let Some(pct) = u.credits_used_pct {
+    for b in &u.buckets {
         s.push(json!({
-            "id": "Antigravity|クレジット使用率|Usage",
-            "name": "クレジット使用率",
-            "hw": "Antigravity",
-            "type": "Usage",
-            "unit": "%",
-            "value": pct
+            "id": format!("Antigravity|{}|Usage", b.id), "name": format!("{} 使用率", b.name),
+            "hw": "Antigravity", "type": "Usage", "unit": "%", "value": b.used_pct
         }));
-    }
-    for m in &u.models {
-        s.push(json!({
-            "id": format!("Antigravity|{}|Usage", m.label),
-            "name": m.label.clone(),
-            "hw": "Antigravity",
-            "type": "Usage",
-            "unit": "%",
-            "value": m.used_pct
-        }));
-        if m.reset_ms > 0 {
+        if b.reset_ms > 0 {
             s.push(json!({
-                "id": format!("Antigravity|{} リセット|Reset", m.label),
-                "name": format!("{} リセット", m.label),
-                "hw": "Antigravity",
-                "type": "Reset",
-                "unit": "",
-                "value": m.reset_ms
+                "id": format!("Antigravity|{}|Reset", b.id), "name": format!("{} リセット", b.name),
+                "hw": "Antigravity", "type": "Reset", "unit": "", "value": b.reset_ms
             }));
         }
     }
     s
 }
 
-// コマンドライン文字列から `--flag` の値を抽出する（`--flag=val` / `--flag val` 両形式対応）。
-fn extract_cmdline_arg(cmd: &str, flag: &str) -> Option<String> {
-    let cmd_lower = cmd.to_ascii_lowercase();
-    let flag_lower = flag.to_ascii_lowercase();
-    let pos = cmd_lower.find(&flag_lower)?;
-    let after = cmd[pos + flag.len()..].trim_start_matches(['=', ' ', '\t']);
-    let end = after.find(|c: char| c.is_whitespace()).unwrap_or(after.len());
-    let val = after[..end].trim().to_string();
-    if val.is_empty() { None } else { Some(val) }
-}
-
-fn is_antigravity_process(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    lower.contains("--app_data_dir antigravity")
-        || lower.contains("\\antigravity\\")
-        || lower.contains("/antigravity/")
-}
-
-// language_server_windows_x64.exe のプロセスリストから (pid, extension_port, csrf_token) を取得。
-#[cfg(windows)]
-fn find_ag_process() -> Option<(u32, u16, String)> {
-    let ps = r#"Get-CimInstance Win32_Process -Filter "name='language_server.exe'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress"#;
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+// agy の場所: 環境変数 AGY_BIN → 標準のインストール先 → PATH。
+fn find_agy() -> Option<String> {
+    if let Ok(p) = std::env::var("AGY_BIN") {
+        if !p.trim().is_empty() {
+            return Some(p.trim().to_string());
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = std::path::Path::new(&local).join("agy").join("bin").join("agy.exe");
+        if p.is_file() {
+            return Some(p.to_string_lossy().into_owned());
+        }
+    }
+    let mut cmd = Command::new("where");
+    cmd.arg("agy");
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
     let out = cmd.output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let text = text.trim();
-    if text.is_empty() { return None; }
-    let v: Value = serde_json::from_str(text).ok()?;
-    let items: Vec<&Value> = match v.as_array() {
-        Some(arr) => arr.iter().collect(),
-        None => vec![&v],
-    };
-    for item in items {
-        let cmd_line = item["CommandLine"].as_str().unwrap_or("");
-        if !is_antigravity_process(cmd_line) { continue; }
-        let pid = item["ProcessId"].as_u64()? as u32;
-        let port: u16 = extract_cmdline_arg(cmd_line, "--https_server_port")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        let token = extract_cmdline_arg(cmd_line, "--csrf_token")?;
-        return Some((pid, port, token));
-    }
-    None
+    String::from_utf8_lossy(&out.stdout).lines().map(str::trim).find(|l| !l.is_empty()).map(String::from)
 }
 
-// PID がリッスン中の TCP ポート一覧を返す。
-#[cfg(windows)]
-fn get_ag_listening_ports(pid: u32) -> Vec<u16> {
-    let ps = format!(
-        "Get-NetTCPConnection -OwningProcess {pid} -State Listen | Select-Object -ExpandProperty LocalPort | ConvertTo-Json -Compress"
-    );
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-NonInteractive", "-Command", ps.as_str()]);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let out = match cmd.output() { Ok(o) => o, Err(_) => return vec![] };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let v: Value = match serde_json::from_str(text.trim()) { Ok(v) => v, Err(_) => return vec![] };
-    let mut ports = vec![];
-    match &v {
-        Value::Array(arr) => { for x in arr { if let Some(p) = x.as_u64() { ports.push(p as u16); } } }
-        Value::Number(n) => { if let Some(p) = n.as_u64() { ports.push(p as u16); } }
-        _ => {}
-    }
-    ports.sort();
-    ports
-}
-
-// ポートが実際に Antigravity の API ポートか簡易ヘルスチェック。
-fn test_ag_port(port: u16, token: &str) -> bool {
-    let Ok(tls) = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-    else { return false; };
-    let agent = ureq::AgentBuilder::new()
-        .tls_connector(std::sync::Arc::new(tls))
-        .timeout_connect(Duration::from_secs(2))
-        .timeout_read(Duration::from_secs(3))
-        .build();
-    let url = format!(
-        "https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUnleashData"
-    );
-    agent.post(&url)
-        .set("Content-Type", "application/json")
-        .set("Connect-Protocol-Version", "1")
-        .set("X-Codeium-Csrf-Token", token)
-        .send_string(r#"{"wrapper_data":{}}"#)
-        .is_ok()
-}
-
-pub fn parse_antigravity_usage(body: &str) -> Result<AntigravityUsage, String> {
-    let v: Value = serde_json::from_str(body).map_err(|e| format!("json: {e}"))?;
-    let us = &v["userStatus"];
-
-    let credits_used_pct = {
-        let monthly = us["planStatus"]["planInfo"]["monthlyPromptCredits"].as_f64().unwrap_or(0.0);
-        let available = us["planStatus"]["availablePromptCredits"].as_f64().unwrap_or(0.0);
-        if monthly > 0.0 {
-            Some(((monthly - available) / monthly * 100.0).clamp(0.0, 100.0))
-        } else {
-            None
-        }
-    };
-
-    let models = if let Some(arr) = us["cascadeModelConfigData"]["clientModelConfigs"].as_array() {
-        arr.iter()
-            .filter(|m| m["quotaInfo"].is_object())
-            .filter_map(|m| {
-                let label = m["label"].as_str()?.to_string();
-                let remaining = m["quotaInfo"]["remainingFraction"].as_f64().unwrap_or(1.0);
-                let reset_ms = iso_to_epoch_ms(&m["quotaInfo"]["resetTime"]);
-                Some(AgModel {
-                    label,
-                    used_pct: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
-                    reset_ms,
-                })
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-
-    Ok(AntigravityUsage { credits_used_pct, models })
-}
-
-#[cfg(windows)]
 pub fn fetch_antigravity_usage() -> Result<AntigravityUsage, String> {
-    let (pid, ext_port, token) =
-        find_ag_process().ok_or("Antigravity: language_server not found (not running?)")?;
+    let bin = find_agy().ok_or("agy (Antigravity CLI) not found")?;
+    let mut cmd = Command::new(bin);
+    cmd.args(["usage", "--json"]);
+    parse_antigravity_usage(&run_capture(cmd, Duration::from_secs(30), "agy usage")?)
+}
 
-    // extension_port を優先。候補がなければ全 Listen ポートをスキャン。
-    let mut candidates: Vec<u16> = vec![];
-    if ext_port > 0 { candidates.push(ext_port); }
-    for p in get_ag_listening_ports(pid) { if p != ext_port { candidates.push(p); } }
+// ---- Muse (muse.ai) の使用量 ----
+// 公開 API が無い。設定画面が使う読み取り処理を、Muse アプリ（利用者が別に入れている自作クライアント）の
+// Python とログイン情報で呼ぶ。仕組みと理由は muse_usage.py の冒頭を参照。
+// Muse アプリのフォルダが設定されているときだけ動く。
 
-    let port = candidates
-        .into_iter()
-        .find(|&p| test_ag_port(p, &token))
-        .ok_or_else(|| format!("Antigravity: no responding port (PID={pid})"))?;
+const MUSE_SCRIPT: &str = include_str!("muse_usage.py");
 
-    let tls = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true)
-        .build()
-        .map_err(|e| format!("tls: {e}"))?;
-    let agent = ureq::AgentBuilder::new()
-        .tls_connector(std::sync::Arc::new(tls))
-        .timeout_connect(Duration::from_secs(3))
-        .timeout_read(Duration::from_secs(5))
-        .build();
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct MuseUsage {
+    pub tier: String,
+    pub weekly_pct: f64,
+    pub weekly_reset: i64,          // epoch ミリ秒。0 = 不明
+    pub topup_pct: Option<f64>,     // トップアップ（追加購入分）の使用率
+}
 
-    let url = format!(
-        "https://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus"
-    );
-    let body = json!({
-        "metadata": { "ideName": "antigravity", "extensionName": "antigravity", "locale": "en" }
+pub fn parse_muse_usage(line: &str) -> Result<MuseUsage, String> {
+    let v: Value = serde_json::from_str(line.trim()).map_err(|e| format!("json: {e}"))?;
+    if v["ok"].as_bool() != Some(true) {
+        return Err(v["error"].as_str().unwrap_or("unknown error").to_string());
+    }
+    Ok(MuseUsage {
+        tier: v["tier"].as_str().unwrap_or("").to_string(),
+        weekly_pct: v["weeklyPct"].as_f64().ok_or("no weeklyPct")?.clamp(0.0, 100.0),
+        weekly_reset: v["weeklyResetsAt"].as_i64().map(|s| s * 1000).unwrap_or(0),
+        topup_pct: v["topupPct"].as_f64().map(|p| p.clamp(0.0, 100.0)),
     })
-    .to_string();
-
-    let resp = agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .set("Connect-Protocol-Version", "1")
-        .set("X-Codeium-Csrf-Token", &token)
-        .send_string(&body)
-        .map_err(|e| format!("request: {e}"))?;
-
-    parse_antigravity_usage(&resp.into_string().map_err(|e| format!("body: {e}"))?)
 }
 
-#[cfg(not(windows))]
-pub fn fetch_antigravity_usage() -> Result<AntigravityUsage, String> {
-    Err("Antigravity: Windows only".into())
+fn muse_sensors(u: &MuseUsage) -> Vec<Value> {
+    let mut s = vec![json!({
+        "id": "Muse|週 使用率|Usage", "name": "週 使用率", "hw": "Muse", "type": "Usage", "unit": "%", "value": u.weekly_pct
+    })];
+    if u.weekly_reset > 0 {
+        s.push(json!({
+            "id": "Muse|週 リセット|Reset", "name": "週 リセット", "hw": "Muse", "type": "Reset", "unit": "", "value": u.weekly_reset
+        }));
+    }
+    if let Some(p) = u.topup_pct {
+        s.push(json!({
+            "id": "Muse|トップアップ使用率|Usage", "name": "トップアップ使用率", "hw": "Muse", "type": "Usage", "unit": "%", "value": p
+        }));
+    }
+    s
+}
+
+// muse_dir = Muse アプリのフォルダ、action_cache = 呼び出し識別子を覚えておくファイル。
+// 識別子の探し直し（muse.ai の更新後）は 30〜40 秒かかるので、制限時間は長めにとる。
+pub fn fetch_muse_usage(muse_dir: &std::path::Path, action_cache: &std::path::Path) -> Result<MuseUsage, String> {
+    let python = muse_dir.join(".venv").join("Scripts").join("python.exe");
+    if !python.is_file() {
+        return Err(format!("Muse の Python が無い: {}", python.display()));
+    }
+    let mut cmd = Command::new(python);
+    cmd.arg("-I").arg("-c").arg(MUSE_SCRIPT).arg(muse_dir).arg(action_cache);
+    cmd.env("PYTHONIOENCODING", "utf-8");
+    parse_muse_usage(&run_capture(cmd, Duration::from_secs(180), "muse usage")?)
 }
 
 #[cfg(test)]
@@ -738,83 +700,83 @@ mod tests {
                     "REAL Codex usage: has5h={} 5h={:.1}%(reset_ms={}) / has7d={} 7d={:.1}%(reset_ms={})",
                     u.has_5h, u.h5_pct, u.h5_reset, u.has_7d, u.d7_pct, u.d7_reset
                 );
-                println!("EVENT JSON: {}", usage_event_json(None, Some(&u), None));
+                println!("EVENT JSON: {}", usage_event_json(None, Some(&u), None, None));
                 assert!(u.has_5h || u.has_7d);
             }
             Err(e) => panic!("codex fetch failed: {e}"),
         }
     }
 
+    // 2026-12-10 に実機の `agy usage --json` で取った応答（説明文は短くした）。
+    const AGY_USAGE_JSON: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"...","command":{"name":"usage","data":{"description":"...","groups":[
+        {"name":"Gemini Models","buckets":[
+            {"id":"gemini-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":0.4688991904258728,"reset_time":"2026-12-15T14:43:55Z"},
+            {"id":"gemini-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":0.3826774060726166,"reset_time":"2026-12-09T16:05:11Z"}]},
+        {"name":"Claude and GPT models","buckets":[
+            {"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1},
+            {"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1}]}]}}}"#;
+
     #[test]
-    fn antigravity_parse_credits_and_models() {
-        let body = r#"{
-            "userStatus": {
-                "planStatus": {
-                    "planInfo": { "monthlyPromptCredits": 1000 },
-                    "availablePromptCredits": 750
-                },
-                "cascadeModelConfigData": {
-                    "clientModelConfigs": [
-                        {
-                            "label": "Cascade Base",
-                            "quotaInfo": { "remainingFraction": 0.8, "resetTime": "2026-07-25T00:00:00Z" }
-                        },
-                        {
-                            "label": "Cascade Frontier",
-                            "quotaInfo": { "remainingFraction": 0.3, "resetTime": "2026-07-25T00:00:00Z" }
-                        }
-                    ]
-                }
-            }
-        }"#;
-        let u = parse_antigravity_usage(body).unwrap();
-        assert_eq!(u.credits_used_pct, Some(25.0)); // (1000-750)/1000*100
-        assert_eq!(u.models.len(), 2);
-        assert_eq!(u.models[0].label, "Cascade Base");
-        assert!((u.models[0].used_pct - 20.0).abs() < 0.01); // (1-0.8)*100
-        assert_eq!(u.models[1].label, "Cascade Frontier");
-        assert!((u.models[1].used_pct - 70.0).abs() < 0.01); // (1-0.3)*100
-        assert!(u.models[0].reset_ms > 0);
+    fn antigravity_parses_cli_usage() {
+        let u = parse_antigravity_usage(AGY_USAGE_JSON).unwrap();
+        assert_eq!(u.buckets.len(), 4);
+        let g5 = u.buckets.iter().find(|b| b.id == "gemini-5h").unwrap();
+        assert_eq!(g5.name, "Gemini 5h");
+        assert!((g5.used_pct - 61.73).abs() < 0.01); // 残り 38.27% → 使用 61.73%
+        assert!(g5.reset_ms > 0);
+        let cw = u.buckets.iter().find(|b| b.id == "3p-weekly").unwrap();
+        assert_eq!(cw.name, "Claude/GPT 週");
+        assert_eq!(cw.used_pct, 0.0);
+        assert_eq!(cw.reset_ms, 0); // 使っていない枠はリセット時刻が無い
+    }
+
+    // リセット時刻の無い枠はリセットのセンサーを出さない。ID は表示名ではなく枠の id で作る。
+    #[test]
+    fn antigravity_sensors_use_bucket_ids() {
+        let s = antigravity_sensors(&parse_antigravity_usage(AGY_USAGE_JSON).unwrap());
+        assert_eq!(s.len(), 6); // 使用率 4 + リセット 2（Gemini の2枠だけ）
+        assert!(s.iter().any(|x| x["id"] == "Antigravity|gemini-5h|Usage" && x["name"] == "Gemini 5h 使用率"));
+        assert!(s.iter().any(|x| x["id"] == "Antigravity|gemini-weekly|Reset" && x["type"] == "Reset"));
+        assert!(!s.iter().any(|x| x["id"] == "Antigravity|3p-5h|Reset"));
+    }
+
+    // ログインしていない等で SUCCESS 以外が返ったら、空の値ではなくエラーにする。
+    #[test]
+    fn antigravity_rejects_non_success() {
+        let e = parse_antigravity_usage(r#"{"status":"ERROR","response":"You are not logged into Antigravity"}"#).unwrap_err();
+        assert!(e.contains("not logged"));
+        assert!(parse_antigravity_usage("not json").is_err());
     }
 
     #[test]
-    fn antigravity_parse_no_credits_no_models() {
-        let u = parse_antigravity_usage(r#"{"userStatus":{}}"#).unwrap();
-        assert!(u.credits_used_pct.is_none());
-        assert!(u.models.is_empty());
+    fn muse_parses_helper_output() {
+        let u = parse_muse_usage(r#"{"ok": true, "tier": "Power", "weeklyPct": 3, "weeklyResetsAt": 1797268888, "topupPct": 20.9067625}"#).unwrap();
+        assert_eq!(u.tier, "Power");
+        assert_eq!(u.weekly_pct, 3.0);
+        assert_eq!(u.weekly_reset, 1_797_268_888_000); // 秒 → ミリ秒
+        let s = muse_sensors(&u);
+        assert_eq!(s.len(), 3);
+        assert_eq!(s[0]["id"], "Muse|週 使用率|Usage");
+        assert_eq!(s[1]["value"], 1_797_268_888_000i64);
+        assert!((s[2]["value"].as_f64().unwrap() - 20.91).abs() < 0.01);
     }
 
     #[test]
-    fn antigravity_sensors_emits_correct_ids() {
-        let u = AntigravityUsage {
-            credits_used_pct: Some(25.0),
-            models: vec![AgModel { label: "Frontier".into(), used_pct: 70.0, reset_ms: 1_700_000_000_000 }],
-        };
-        let s = antigravity_sensors(&u);
-        assert_eq!(s.len(), 3); // credits + model_pct + model_reset
-        assert_eq!(s[0]["id"], "Antigravity|クレジット使用率|Usage");
-        assert_eq!(s[0]["hw"], "Antigravity");
-        assert_eq!(s[0]["value"], 25.0);
-        assert_eq!(s[1]["id"], "Antigravity|Frontier|Usage");
-        assert_eq!(s[2]["id"], "Antigravity|Frontier リセット|Reset");
-        assert_eq!(s[2]["type"], "Reset");
+    fn muse_reports_helper_errors() {
+        let e = parse_muse_usage(r#"{"ok": false, "error": "fetchSubscriptionAction returned no subscription"}"#).unwrap_err();
+        assert!(e.contains("no subscription"));
+        assert!(parse_muse_usage("").is_err());
     }
 
-    // 実 Antigravity プロセスを叩く実測テスト（Antigravity 起動中のみ動作）。
-    // 実行: cargo test real_antigravity_usage -- --ignored --nocapture
+    // 実機の agy を呼ぶ実測テスト。実行: cargo test real_antigravity_usage -- --ignored --nocapture
     #[test]
     #[ignore]
     fn real_antigravity_usage() {
-        match fetch_antigravity_usage() {
-            Ok(u) => {
-                println!("REAL Antigravity: credits={:?}%", u.credits_used_pct);
-                for m in &u.models {
-                    println!("  model={} used={:.1}% reset_ms={}", m.label, m.used_pct, m.reset_ms);
-                }
-                assert!(u.credits_used_pct.is_some() || !u.models.is_empty());
-            }
-            Err(e) => panic!("antigravity fetch failed: {e}"),
+        let u = fetch_antigravity_usage().expect("agy usage");
+        for b in &u.buckets {
+            println!("  {} ({}) used={:.1}% reset_ms={}", b.name, b.id, b.used_pct, b.reset_ms);
         }
+        assert!(!u.buckets.is_empty());
     }
 
     // 実エンドポイントを叩く実測テスト（このPCの実トークンを使用）。
