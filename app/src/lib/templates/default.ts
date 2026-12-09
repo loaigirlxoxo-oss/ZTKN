@@ -1,5 +1,6 @@
 import { createPanel, createItem, type Panel, type PanelItem } from "$lib/model/panel";
 import { sensors } from "$lib/sensors/live.svelte";
+import { editor } from "$lib/editor/editorState.svelte";
 import { pickLhm, pickNetwork, totalPowerIds, gpuPowerIsEstimated, systemPowerId } from "$lib/sensors/match";
 
 // 標準テンプレ「Default」。CPU/GPU(丸ゲージ+中心%、温度・メモリ横バー)、ネットワーク線グラフ、
@@ -151,10 +152,14 @@ export function buildDefaultTemplate(): Panel {
     { kind: "reset", title: "5h リセット", id: CR("5h リセット") },
     { kind: "reset", title: "7d リセット", id: CR("7d リセット") },
   ]);
-  // Codex(plusプラン)は7d枠のみ＝5h枠は存在しない。実在する枠だけ置く。
+  // Codex の長い枠はプランで長さが違い（plus は 7d、Go は 30d）、センサー名もそれに合わせて変わる。
+  // いま値が届いている Codex の使用率から長い枠の呼び名を拾う（カタログには前のプランの名前も残るので、値の有無で選ぶ）。
+  // まだ届いていなければ 7d として置く。5h 枠は無いプランが多いので置かない。
+  const codexWin = sensors.list.find((s) => s.hw === "Codex" && s.type === "Usage" && !s.name.startsWith("5h") && editor.usageValues.has(s.id))
+    ?.name.replace(" 使用率", "") ?? "7d";
   column(1, "Codex", CODEX, [
-    { kind: "bar", title: "7d 使用率", id: XU("7d 使用率") },
-    { kind: "reset", title: "7d リセット", id: XR("7d リセット") },
+    { kind: "bar", title: `${codexWin} 使用率`, id: XU(`${codexWin} 使用率`) },
+    { kind: "reset", title: `${codexWin} リセット`, id: XR(`${codexWin} リセット`) },
   ]);
   // Antigravity は Gemini と Claude/GPT の2グループ。使っていない枠はリセット時刻が来ないので、Gemini 5h だけ数える。
   column(2, "Antigravity", AGY, [

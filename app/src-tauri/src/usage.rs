@@ -200,6 +200,19 @@ pub struct CodexUsage {
     pub d7_pct: f64,
     pub d7_reset: i64,
     pub has_7d: bool,
+    /// 長い方の枠の呼び名。枠の長さはプランで違う（plus は7日、Go は30日）ので、実際の長さから付ける。
+    pub long_label: String,
+}
+
+// 枠の長さ(分)を呼び名に。日単位で割り切れれば "7d" "30d"、そうでなければ時間で "12h"。
+fn window_label(mins: i64) -> String {
+    if mins > 0 && mins % 1440 == 0 {
+        format!("{}d", mins / 1440)
+    } else if mins > 0 && mins % 60 == 0 {
+        format!("{}h", mins / 60)
+    } else {
+        "7d".into() // 長さが返ってこないときは、従来の呼び名にしておく
+    }
 }
 
 fn codex_sensors(u: &CodexUsage) -> Vec<Value> {
@@ -215,14 +228,14 @@ fn codex_sensors(u: &CodexUsage) -> Vec<Value> {
         s.push(reset("5h リセット", u.h5_reset));
     }
     if u.has_7d {
-        s.push(pct("7d 使用率", u.d7_pct));
-        s.push(reset("7d リセット", u.d7_reset));
+        s.push(pct(&format!("{} 使用率", u.long_label), u.d7_pct));
+        s.push(reset(&format!("{} リセット", u.long_label), u.d7_reset));
     }
     s
 }
 
 // account/rateLimits/read の result を CodexUsage へ（防御的）。
-// primary/secondary を位置ではなく windowDurationMins で 5h枠(≤720分)/7d枠 に振り分ける
+// primary/secondary を位置ではなく windowDurationMins で 5h枠(≤720分)/長い枠 に振り分ける
 // （実機 plus は primary=10080分=7d の1枠のみ等、プラン差があるため）。resetsAt は epoch秒→ms。
 pub fn parse_codex_rate_limits(result: &Value) -> Option<CodexUsage> {
     let limits = result.get("rateLimits")?;
@@ -246,6 +259,7 @@ pub fn parse_codex_rate_limits(result: &Value) -> Option<CodexUsage> {
             u.d7_pct = pct;
             u.d7_reset = reset_ms;
             u.has_7d = true;
+            u.long_label = window_label(mins);
         }
     }
     if any {
@@ -689,6 +703,22 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[0]["id"], "Codex|7d 使用率|Usage");
         assert_eq!(s[1]["id"], "Codex|7d リセット|Reset");
+    }
+
+    // Go プランは 30日（43200分）の1枠だけ（2026-12-10 実測）。7d と呼ばず 30d と呼ぶ。
+    #[test]
+    fn codex_names_long_window_by_its_length() {
+        let result = json!({ "rateLimits": {
+            "primary": { "usedPercent": 0, "resetsAt": 1_799_424_575_i64, "windowDurationMins": 43200 },
+            "secondary": null
+        }});
+        let u = parse_codex_rate_limits(&result).unwrap();
+        assert_eq!(u.long_label, "30d");
+        let s = codex_sensors(&u);
+        assert_eq!(s[0]["id"], "Codex|30d 使用率|Usage");
+        assert_eq!(s[1]["id"], "Codex|30d リセット|Reset");
+        assert_eq!(window_label(10080), "7d");
+        assert_eq!(window_label(0), "7d");
     }
 
     #[test]
